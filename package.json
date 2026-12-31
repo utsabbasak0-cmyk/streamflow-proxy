@@ -1,7 +1,7 @@
 {
   "name": "streamflow-node-proxy",
-  "version": "1.0.0",
-  "description": "Zero-dependency non-Cloudflare streaming proxy for StreamFlow (MX Player, VLC & Browser)",
+  "version": "1.1.0",
+  "description": "Zero-dependency non-Cloudflare streaming proxy with HTML guard & host resolver",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"

@@ -131,6 +131,48 @@ async function handleNet(req, res) {
   }
 }
 
+function resolveHostHtmlToMediaUrl(html, baseUrl) {
+  const txt = String(html || "");
+  if (!txt) return "";
+  const candidates = [];
+  const pushU = (u) => {
+    if (!u) return;
+    let s = String(u).replace(/&amp;/g, "&").replace(/\\u0026/g, "&").trim();
+    if (s.startsWith("//")) s = "https:" + s;
+    try { s = new URL(s, baseUrl).href; } catch (_) { return; }
+    if (!/^https?:\/\//i.test(s)) return;
+    if (/\.(css|js|png|jpg|jpeg|webp|svg|ico|woff2?)(\?|$)/i.test(s)) return;
+    candidates.push(s);
+  };
+
+  // 1) Direct media / worker / fsl / pixeldrain / r2 / cdn links inside HTML or scripts
+  const rxList = [
+    /https?:\/\/[^\s"'<>\\)]+\.(?:mkv|mp4|webm|m3u8)(?:\?[^\s"'<>\\)]*)?/gi,
+    /https?:\/\/[^\s"'<>\\)]*(?:pixeldrain\.com\/api\/file|fsl[-a-z0-9]*\.|workers\.dev\/[^\s"'<>\\)]*\/dl|r2\.dev\/|cdn\.[^\s"'<>\\)]*\/(?:dl|get|file)\/)[^\s"'<>\\)]*/gi,
+    /(?:data-url|data-href|href|file|src)\s*[:=]\s*["']([^"']+(?:\.(?:mkv|mp4|webm|m3u8)|\/(?:dl|download|stream|file)\/)[^"']*)["']/gi
+  ];
+  for (const rx of rxList) {
+    let m;
+    while ((m = rx.exec(txt)) !== null) {
+      pushU(m[1] || m[0]);
+      if (candidates.length >= 20) break;
+    }
+  }
+
+  // Prefer direct video/HLS hosts over intermediate /file/ pages
+  const score = (u) => {
+    let sc = 0;
+    if (/\.(mkv|mp4|webm)(\?|$)/i.test(u)) sc += 100;
+    if (/\.m3u8(\?|$)/i.test(u)) sc += 90;
+    if (/pixeldrain\.com\/api\/file/i.test(u)) sc += 80;
+    if (/fsl|workers\.dev|r2\.dev|vcloud|hubcloud|dl\./i.test(u)) sc += 60;
+    if (/\/file\/[A-Za-z0-9]+$/i.test(u)) sc -= 120;
+    return sc;
+  };
+  candidates.sort((a, b) => score(b) - score(a));
+  return candidates.find(u => score(u) > 0) || "";
+}
+
 async function handleProxy(req, res, urlObj) {
   const target = String(urlObj.searchParams.get("url") || "").trim();
   if (!/^https?:\/\//i.test(target)) return sendJson(res, 400, { error: "Invalid url" });
@@ -218,17 +260,49 @@ async function handleProxy(req, res, urlObj) {
       }
     }
 
-    const ct = (upstream.headers.get("content-type") || "application/octet-stream").toLowerCase();
-    const ce = (upstream.headers.get("content-encoding") || "").toLowerCase();
-    const isVideoFile = /\.(mp4|mkv|webm|avi|mov)(\?|$)/i.test(target) || ct.startsWith("video/");
+    let activeTarget = target;
+    let activeUpstream = upstream;
+    let activeCt = (activeUpstream.headers.get("content-type") || "application/octet-stream").toLowerCase();
+
+    // Auto-resolve file-host HTML pages (GDFlix / HubCloud / VCloud / GoFile) into direct media URLs!
+    if (activeUpstream.ok && activeCt.includes("text/html") && !isPlaylist && !forceHls) {
+      const htmlBody = await activeUpstream.text();
+      const resolvedUrl = resolveHostHtmlToMediaUrl(htmlBody, activeUpstream.url || activeTarget);
+      if (resolvedUrl && /^https?:\/\//i.test(resolvedUrl) && resolvedUrl !== activeTarget) {
+        const rh = { ...headers };
+        try { rh.Referer = new URL(activeUpstream.url || activeTarget).origin + "/"; } catch (_) {}
+        const r2 = await fetchTimed(resolvedUrl, { method: isHead ? "HEAD" : "GET", headers: rh }, 16000);
+        if (r2.ok) {
+          activeTarget = resolvedUrl;
+          activeUpstream = r2;
+          activeCt = (activeUpstream.headers.get("content-type") || "application/octet-stream").toLowerCase();
+        } else {
+          try { await r2.body?.cancel?.(); } catch (_) {}
+        }
+      }
+    }
+
+    // Reject HTML block/landing pages with 415 so MX Player & VLC fail cleanly instead of disguising HTML as video/*
+    if (activeUpstream.ok && activeCt.includes("text/html") && !isPlaylist && !forceHls) {
+      try { await activeUpstream.body?.cancel?.(); } catch (_) {}
+      return sendJson(res, 415, {
+        error: "upstream_returned_html",
+        message: "Target URL returned an HTML webpage/block page instead of a direct video stream.",
+        host: (() => { try { return new URL(activeTarget).hostname; } catch (_) { return activeTarget; } })()
+      });
+    }
+
+    const ct = activeCt;
+    const ce = (activeUpstream.headers.get("content-encoding") || "").toLowerCase();
+    const isVideoFile = /\.(mp4|mkv|webm|avi|mov)(\?|$)/i.test(activeTarget) || ct.startsWith("video/");
 
     let normalizedCt = "";
-    if (upstream.ok && !ct.includes("text/html") && !ct.includes("application/json")) {
-      if (/\.mkv(\?|$)/i.test(target) || ct.includes("matroska")) {
+    if (activeUpstream.ok && !ct.includes("text/html") && !ct.includes("application/json")) {
+      if (/\.mkv(\?|$)/i.test(activeTarget) || ct.includes("matroska")) {
         normalizedCt = isExtPlayer ? "video/x-matroska" : "video/webm";
       } else if (ct.includes("octet-stream") || ct === "") {
-        if (/\.mp4(\?|$)/i.test(target)) normalizedCt = "video/mp4";
-        else if (/\.webm(\?|$)/i.test(target)) normalizedCt = "video/webm";
+        if (/\.mp4(\?|$)/i.test(activeTarget)) normalizedCt = "video/mp4";
+        else if (/\.webm(\?|$)/i.test(activeTarget)) normalizedCt = "video/webm";
       }
     }
 
@@ -237,26 +311,26 @@ async function handleProxy(req, res, urlObj) {
       ? ["content-type", "content-range", "accept-ranges", "etag", "last-modified"]
       : ["content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified"];
     for (const k of copyKeys) {
-      const v = upstream.headers.get(k);
+      const v = activeUpstream.headers.get(k);
       if (v) outHdrs[k] = v;
     }
     if (normalizedCt) outHdrs["content-type"] = normalizedCt;
     if (!outHdrs["accept-ranges"]) outHdrs["accept-ranges"] = "bytes";
 
-    if (isHead || !upstream.ok || !upstream.body) {
+    if (isHead || !activeUpstream.ok || !activeUpstream.body) {
       setCors(res, outHdrs);
-      res.writeHead(upstream.status);
-      if (isHead || !upstream.body) return res.end();
-      const nodeStream = Readable.fromWeb(upstream.body);
+      res.writeHead(activeUpstream.status);
+      if (isHead || !activeUpstream.body) return res.end();
+      const nodeStream = Readable.fromWeb(activeUpstream.body);
       req.on("close", () => nodeStream.destroy());
       return nodeStream.pipe(res);
     }
 
     // Rewrite HLS .m3u8 manifests so all variants & segments route through this Node proxy
     if (!isSegment && !isVideoFile && !range && (forceHls || isPlaylist || ct.includes("mpegurl") || ct.includes("m3u8"))) {
-      const text = await upstream.text();
+      const text = await activeUpstream.text();
       if (text.trimStart().startsWith("#EXTM3U") || text.includes("#EXT-X-")) {
-        const base = new URL(upstream.url || target);
+        const base = new URL(activeUpstream.url || activeTarget);
         const pubOrigin = getPublicOrigin(req);
         const tail = `${referer ? `&referer=${encodeURIComponent(referer)}` : ""}${originH ? `&origin=${encodeURIComponent(originH)}` : ""}${uaH ? `&ua=${encodeURIComponent(uaH)}` : ""}${cookieH ? `&cookie=${encodeURIComponent(cookieH)}` : ""}${hdrParam ? `&hdr=${encodeURIComponent(hdrParam)}` : ""}`;
         const isMaster = text.includes("#EXT-X-STREAM-INF") && !text.includes("#EXTINF:");
@@ -289,14 +363,14 @@ async function handleProxy(req, res, urlObj) {
         return res.end(rewritten);
       }
       setCors(res, outHdrs);
-      res.writeHead(upstream.status);
+      res.writeHead(activeUpstream.status);
       return res.end(text);
     }
 
     // Direct zero-copy binary video streaming (handles 2GB+ MKV files with minimal RAM!)
     setCors(res, outHdrs);
-    res.writeHead(upstream.status);
-    const nodeStream = Readable.fromWeb(upstream.body);
+    res.writeHead(activeUpstream.status);
+    const nodeStream = Readable.fromWeb(activeUpstream.body);
     req.on("close", () => nodeStream.destroy());
     nodeStream.on("error", () => { try { res.end(); } catch (_) {} });
     nodeStream.pipe(res);
@@ -316,7 +390,7 @@ const server = http.createServer(async (req, res) => {
   const path = urlObj.pathname;
 
   if (path === "/" || path === "/health") {
-    return sendJson(res, 200, { ok: true, service: "StreamFlow Node Proxy", version: "1.0", node: process.version });
+    return sendJson(res, 200, { ok: true, service: "StreamFlow Node Proxy", version: "1.1-MEDIA-GUARD", node: process.version });
   }
   if (path === "/proxy" || path.startsWith("/proxy/") || path === "/api/proxy" || path.startsWith("/api/proxy/")) {
     return handleProxy(req, res, urlObj);
